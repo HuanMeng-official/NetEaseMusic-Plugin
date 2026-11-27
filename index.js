@@ -5,7 +5,7 @@ import {
   upgradeHttps,
 } from "./src/api.js";
 import { encodeQrSvgDataUrl } from "./src/qrcode.js";
-import { parseNeteaseYrc } from "./src/yrc.js";
+import { parseNeteaseKlyric, parseNeteaseYrc } from "./src/yrc.js";
 
 const VALID_LEVELS = new Set([
   "standard",
@@ -245,12 +245,20 @@ async function fetchLyricsById(songId, signal) {
     typeof res?.yrc?.lyric === "string" && res.yrc.lyric.trim()
       ? res.yrc.lyric
       : undefined;
+  const klyricRaw =
+    typeof res?.klyric?.lyric === "string" && res.klyric.lyric.trim()
+      ? res.klyric.lyric
+      : undefined;
   const ytlrc =
     typeof res?.ytlrc?.lyric === "string" && res.ytlrc.lyric.trim()
       ? res.ytlrc.lyric
       : tlyric;
 
-  const lines = yrcRaw ? parseNeteaseYrc(yrcRaw, ytlrc) : null;
+  const lines = yrcRaw
+    ? parseNeteaseYrc(yrcRaw, ytlrc)
+    : klyricRaw
+      ? parseNeteaseKlyric(klyricRaw, tlyric)
+      : null;
   if (!lrc && !lines) return null;
   return {
     ...(lrc ? { lrc } : {}),
