@@ -2,7 +2,7 @@
   "apiVersion": 1,
   "id": "netease-cloud-music",
   "name": "网易云音乐",
-  "version": "1.0.0",
+  "version": "0.0.1",
   "author": "幻梦official",
   "description": "接入网易云音乐：支持扫码/Cookie 登录个人账号、同步我的歌单与每日推荐、搜索歌曲/专辑/歌单、解析最高超清母带音质音频流与逐词/双语歌词。",
   "entry": "index.js",
