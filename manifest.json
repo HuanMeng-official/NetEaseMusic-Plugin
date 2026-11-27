@@ -1,0 +1,70 @@
+{
+  "apiVersion": 1,
+  "id": "netease-cloud-music",
+  "name": "网易云音乐",
+  "version": "1.0.0",
+  "author": "幻梦official",
+  "description": "接入网易云音乐：支持扫码/Cookie 登录个人账号、同步我的歌单与每日推荐、搜索歌曲/专辑/歌单、解析最高超清母带音质音频流与逐词/双语歌词。",
+  "entry": "index.js",
+  "capabilities": ["music-source", "lyrics-provider", "auth"],
+  "permissions": {
+    "network": [
+      "music.163.com",
+      "*.music.163.com",
+      "music.126.net",
+      "*.music.126.net",
+      "*.126.net",
+      "*.127.net",
+      "*.netease.com"
+    ],
+    "allowLocalNetwork": false,
+    "secrets": true
+  },
+  "configSchema": [
+    {
+      "key": "quality",
+      "type": "select",
+      "label": "播放音质",
+      "description": "请求网易云音频流时优先使用的音质档位（高品/无损/母带需账号具备对应会员权益）。",
+      "default": "lossless",
+      "options": [
+        { "value": "standard", "label": "标准 (128k)" },
+        { "value": "higher", "label": "较高 (192k)" },
+        { "value": "exhigh", "label": "极高 (320k)" },
+        { "value": "lossless", "label": "无损 (FLAC)" },
+        { "value": "hires", "label": "Hi-Res" },
+        { "value": "jyeffect", "label": "高清环绕声" },
+        { "value": "sky", "label": "沉浸环绕声" },
+        { "value": "jymaster", "label": "超清母带" }
+      ]
+    },
+    {
+      "key": "allowVipTrial",
+      "type": "boolean",
+      "label": "允许播放 VIP 试听片段",
+      "description": "关闭后，遇到无会员权限的 VIP 曲目将直接提示需要会员，而非播放 30 秒试听。",
+      "default": true
+    },
+    {
+      "key": "enableLocalCoverMatch",
+      "type": "boolean",
+      "label": "为本地无封面歌曲匹配网易云封面",
+      "description": "开启后，本地歌曲缺少内嵌封面时自动从网易云搜索匹配封面并缓存到本地。",
+      "default": true
+    },
+    {
+      "key": "enableLocalMatch",
+      "type": "boolean",
+      "label": "为本地无歌词曲目匹配网易云歌词",
+      "description": "开启后，本地歌曲缺少内嵌和 .lrc 歌词时自动从网易云搜索匹配并缓存。",
+      "default": false
+    },
+    {
+      "key": "realIp",
+      "type": "string",
+      "label": "自定义 X-Real-IP（可选）",
+      "description": "海外网络遇到地区版权限制时，可填写中国大陆 IP。",
+      "placeholder": "留空默认不设置，如 116.25.146.177"
+    }
+  ]
+}
