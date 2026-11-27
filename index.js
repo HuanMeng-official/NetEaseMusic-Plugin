@@ -502,12 +502,17 @@ export default definePlugin({
         }
       }
 
-      // 访客或推荐结果较少时，补充公开热门歌单与新歌速递
+      // 访客或推荐结果较少时，补充公开热门歌单、新碟上架与新歌速递
       if (sections.length === 0) {
-        const [hotPlRes, newSongRes] = await Promise.allSettled([
+        const [hotPlRes, newAlbumRes, newSongRes] = await Promise.allSettled([
           api.weapiPost(
             "/weapi/personalized/playlist",
             { limit: 12, total: true, n: 1000 },
+            { signal },
+          ),
+          api.weapiPost(
+            "/weapi/album/new",
+            { area: "ALL", offset: 0, limit: 18, total: true },
             { signal },
           ),
           api.weapiPost(
@@ -530,6 +535,19 @@ export default definePlugin({
             });
           }
         }
+        if (newAlbumRes.status === "fulfilled") {
+          const albums = (newAlbumRes.value?.data?.albums || [])
+            .map(mapAlbum)
+            .filter(Boolean);
+          if (albums.length > 0) {
+            sections.push({
+              id: "new-albums",
+              title: "新碟上架",
+              kind: "albums",
+              items: albums,
+            });
+          }
+        }
         if (newSongRes.status === "fulfilled") {
           const songs = (newSongRes.value?.data?.result || [])
             .map((item) => mapSongToTrack(item?.song, item?.picUrl))
@@ -543,9 +561,91 @@ export default definePlugin({
             });
           }
         }
+      } else {
+        // 已登录用户首页也补充「新碟上架」专辑分区，供在线探索与专辑 Cover Flow 共用
+        const newAlbumRes = await api
+          .weapiPost(
+            "/weapi/album/new",
+            { area: "ALL", offset: 0, limit: 18, total: true },
+            { signal },
+          )
+          .catch(() => null);
+        const albums = (newAlbumRes?.data?.albums || [])
+          .map(mapAlbum)
+          .filter(Boolean);
+        if (albums.length > 0) {
+          sections.push({
+            id: "new-albums",
+            title: "新碟上架",
+            kind: "albums",
+            items: albums,
+          });
+        }
       }
 
       return sections;
+    },
+
+    async getUserAlbums({ signal } = {}) {
+      const seen = new Set();
+      const out = [];
+      const appendUnique = (list) => {
+        for (const item of list) {
+          if (!item || seen.has(item.id)) continue;
+          seen.add(item.id);
+          out.push(item);
+        }
+      };
+
+      const profile = await api
+        .fetchAccountProfile({ signal })
+        .catch(() => null);
+
+      const tasks = [
+        api.weapiPost(
+          "/weapi/album/new",
+          { area: "ALL", offset: 0, limit: 24, total: true },
+          { signal },
+        ),
+      ];
+      if (profile) {
+        tasks.unshift(
+          api.weapiPost(
+            "/weapi/album/sublist",
+            { limit: 100, offset: 0, total: true },
+            { signal },
+          ),
+        );
+      }
+
+      const settled = await Promise.allSettled(tasks);
+      if (profile) {
+        const subRes = settled[0];
+        if (subRes?.status === "fulfilled") {
+          const subAlbums = (
+            Array.isArray(subRes.value?.data?.data)
+              ? subRes.value.data.data
+              : []
+          )
+            .map(mapAlbum)
+            .filter(Boolean);
+          appendUnique(subAlbums);
+        }
+      }
+
+      const newRes = settled[profile ? 1 : 0];
+      if (newRes?.status === "fulfilled") {
+        const newAlbums = (
+          Array.isArray(newRes.value?.data?.albums)
+            ? newRes.value.data.albums
+            : []
+        )
+          .map(mapAlbum)
+          .filter(Boolean);
+        appendUnique(newAlbums);
+      }
+
+      return out;
     },
 
     async getUserPlaylists({ signal } = {}) {
