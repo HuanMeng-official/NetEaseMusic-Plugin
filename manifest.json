@@ -43,7 +43,7 @@
       "type": "boolean",
       "label": "允许播放 VIP 试听片段",
       "description": "关闭后，遇到无会员权限的 VIP 曲目将直接提示需要会员，而非播放 30 秒试听。",
-      "default": true
+      "default": false
     },
     {
       "key": "enableLocalCoverMatch",
@@ -57,14 +57,14 @@
       "type": "boolean",
       "label": "为本地无歌词曲目匹配网易云歌词",
       "description": "开启后，本地歌曲缺少内嵌和 .lrc 歌词时自动从网易云搜索匹配并缓存。",
-      "default": false
+      "default": true
     },
     {
       "key": "realIp",
       "type": "string",
       "label": "自定义 X-Real-IP（可选）",
       "description": "海外网络遇到地区版权限制时，可填写中国大陆 IP。",
-      "placeholder": "留空默认不设置，如 116.25.146.177"
+      "placeholder": "留空默认不设置"
     }
   ]
 }
