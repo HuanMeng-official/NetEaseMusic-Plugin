@@ -1,4 +1,4 @@
-import { definePlugin, PluginError } from "dreamisle-plugin-sdk";
+import { definePlugin, parseTrackUri, PluginError } from "dreamisle-plugin-sdk";
 import {
   createNeteaseClient,
   parseCookieString,
@@ -27,8 +27,68 @@ const FALLBACK_QUALITY_MAP = {
 
 let ctx = null;
 let api = null;
+let unsubscribeConfig = null;
 
 const PLACEHOLDER_PIC_IDS = ["5639395138885805", "109951162868128395"];
+const PLAYLIST_CACHE_TTL_MS = 2 * 60 * 1000;
+const MAX_PLAYLIST_CACHE = 20;
+const SONG_DETAIL_BATCH_SIZE = 200;
+const DRAWER_SECTION_ID = "netease-playlists";
+const DRAWER_DAILY_ID = "__daily__";
+const DRAWER_FM_ID = "__fm__";
+const AUTO_SKIP_CODES = new Set(["VIP_REQUIRED", "GEO_BLOCKED", "NOT_FOUND"]);
+const MAX_CONSECUTIVE_SKIPS = 5;
+const SKIP_WINDOW_MS = 15000;
+
+const playlistDetailCache = new Map();
+let cachedDrawerPlaylists = [];
+let activeDrawerItemId = null;
+let likedIdsCache = { userId: null, ids: new Set(), fetchedAt: 0 };
+let lastDetailContext = null; // { kind: 'comments' | 'simi', songId, track, tracks? }
+let skipGuard = { count: 0, windowStart: 0, lastUri: "" };
+let fmRefillInFlight = false;
+
+function isPrivilegePlayable(rawSong, privilege, { allowVipTrial }) {
+  if (!rawSong) return false;
+  if (privilege) {
+    if (Number(privilege.st) < 0) return false;
+    const pl = Number(privilege.pl || 0);
+    const fl = Number(privilege.fl || 0);
+    if (pl <= 0 && fl <= 0) {
+      const fee = Number(privilege.fee ?? rawSong.fee ?? 0);
+      if (fee === 4) return false;
+      if (fee === 1 && !allowVipTrial) return false;
+      if (fee === 0 && Number(privilege.st) < 0) return false;
+    }
+  }
+  return true;
+}
+
+function buildPrivilegeMap(privileges) {
+  const map = new Map();
+  if (!Array.isArray(privileges)) return map;
+  for (const p of privileges) {
+    if (p && p.id != null) map.set(String(p.id), p);
+  }
+  return map;
+}
+
+async function getPlayabilityConfig() {
+  const cfg = (await ctx?.config?.getAll()) || {};
+  return {
+    filterUnplayable: cfg.filterUnplayable === true,
+    allowVipTrial: cfg.allowVipTrial !== false,
+  };
+}
+
+function inferBitsPerSample(level, type) {
+  const lv = String(level || "").toLowerCase();
+  if (lv === "hires" || lv === "jymaster" || lv === "sky") return 24;
+  if (lv === "lossless" || String(type || "").toLowerCase() === "flac") {
+    return 16;
+  }
+  return undefined;
+}
 
 function normalizeNeteasePicUrl(rawUrl, size = 640) {
   const url = upgradeHttps(rawUrl);
@@ -139,17 +199,29 @@ function normalizeMatchText(s) {
     .replace(/[\s\-_()（）[\]【】'"`·.,!?]+/g, "");
 }
 
+async function fetchSongDetailsWithPrivileges(ids, signal) {
+  if (!ids.length) return { songs: [], privilegeById: new Map() };
+  const songs = [];
+  const privilegeById = new Map();
+  for (let i = 0; i < ids.length; i += SONG_DETAIL_BATCH_SIZE) {
+    const batch = ids.slice(i, i + SONG_DETAIL_BATCH_SIZE);
+    const c = JSON.stringify(batch.map((id) => ({ id: Number(id) })));
+    const { data } = await api.weapiPost(
+      "/weapi/v3/song/detail",
+      { c },
+      { signal },
+    );
+    if (Array.isArray(data?.songs)) songs.push(...data.songs);
+    for (const [k, v] of buildPrivilegeMap(data?.privileges)) {
+      privilegeById.set(k, v);
+    }
+  }
+  return { songs, privilegeById };
+}
+
 async function fetchSongDetailsByIds(ids, signal) {
-  if (!ids.length) return [];
-  const c = JSON.stringify(ids.map((id) => ({ id: Number(id) })));
-  const { data } = await api.weapiPost(
-    "/weapi/v3/song/detail",
-    { c },
-    { signal },
-  );
-  return (Array.isArray(data?.songs) ? data.songs : [])
-    .map((s) => mapSongToTrack(s))
-    .filter(Boolean);
+  const { songs } = await fetchSongDetailsWithPrivileges(ids, signal);
+  return songs.map((s) => mapSongToTrack(s)).filter(Boolean);
 }
 
 async function findBestNeteaseTrack(
@@ -268,15 +340,354 @@ async function fetchLyricsById(songId, signal) {
   };
 }
 
-export default definePlugin({
+function formatCommentCount(n) {
+  const num = Number(n || 0);
+  if (!Number.isFinite(num) || num <= 0) return "0 赞";
+  if (num >= 10000) return `${(num / 10000).toFixed(1)}w 赞`;
+  return `${num} 赞`;
+}
+
+function formatCommentTime(ts) {
+  if (!Number.isFinite(ts) || ts <= 0) return "";
+  try {
+    const d = new Date(ts);
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, "0");
+    const day = String(d.getDate()).padStart(2, "0");
+    return `${y}-${m}-${day}`;
+  } catch {
+    return "";
+  }
+}
+
+async function resolveNeteaseSongIdForTrack(track) {
+  if (!track) return null;
+  const parsed = typeof track.uri === "string" ? parseTrackUri(track.uri) : null;
+  if (parsed && parsed.pluginId === ctx?.pluginId && /^\d+$/.test(parsed.trackId)) {
+    return parsed.trackId;
+  }
+  const matched = await findBestNeteaseTrack(track);
+  return matched && /^\d+$/.test(matched.id) ? matched.id : null;
+}
+
+async function fetchLikedSongIdSet(profile, { forceRefresh = false } = {}) {
+  if (!profile?.userId) return new Set();
+  const now = Date.now();
+  if (
+    !forceRefresh &&
+    likedIdsCache.userId === profile.userId &&
+    now - likedIdsCache.fetchedAt < 2 * 60 * 1000
+  ) {
+    return likedIdsCache.ids;
+  }
+  const { data } = await api.weapiPost("/weapi/song/like/get", {
+    uid: Number(profile.userId),
+  });
+  const ids = new Set(
+    (Array.isArray(data?.ids) ? data.ids : []).map((id) => String(id)),
+  );
+  likedIdsCache = { userId: profile.userId, ids, fetchedAt: now };
+  return ids;
+}
+
+async function publishDrawerSection(playlists = cachedDrawerPlaylists) {
+  if (!ctx?.ui?.setDrawerSections) return;
+  const cfg = (await ctx.config.getAll()) || {};
+  if (cfg.showPlaylistsInDrawer === false || !Array.isArray(playlists) || playlists.length === 0) {
+    await ctx.ui.setDrawerSections([]).catch(() => {});
+    return;
+  }
+  const items = [
+    {
+      id: DRAWER_DAILY_ID,
+      title: "每日推荐",
+      subtitle: "网易云今日个性化推荐歌曲",
+      badge: "日推",
+      active: activeDrawerItemId === DRAWER_DAILY_ID,
+    },
+    {
+      id: DRAWER_FM_ID,
+      title: "私人 FM",
+      subtitle: "网易云无限私人电台（自动续播）",
+      badge: "FM",
+      active: activeDrawerItemId === DRAWER_FM_ID,
+    },
+    ...playlists.slice(0, 40).map((pl) => ({
+      id: pl.id,
+      title: pl.title,
+      subtitle: pl.creator ? `创建者：${pl.creator}` : undefined,
+      badge: Number.isInteger(pl.trackCount) ? String(pl.trackCount) : undefined,
+      active: activeDrawerItemId === pl.id,
+    })),
+  ];
+  await ctx.ui
+    .setDrawerSections([
+      {
+        id: DRAWER_SECTION_ID,
+        title: "网易云歌单",
+        collapsible: true,
+        items,
+      },
+    ])
+    .catch(() => {});
+}
+
+async function syncUserPlaylistsToDrawer({ notifyOnError = false } = {}) {
+  if (!ctx || !api) return;
+  const cfg = (await ctx.config.getAll()) || {};
+  if (cfg.showPlaylistsInDrawer === false) {
+    cachedDrawerPlaylists = [];
+    await ctx.ui.setDrawerSections([]).catch(() => {});
+    return;
+  }
+  try {
+    const profile = await api.fetchAccountProfile({ forceRefresh: false });
+    if (!profile) {
+      cachedDrawerPlaylists = [];
+      await ctx.ui.setDrawerSections([]).catch(() => {});
+      return;
+    }
+    const { data } = await api.weapiPost("/weapi/user/playlist", {
+      uid: Number(profile.userId),
+      limit: 60,
+      offset: 0,
+      includeVideo: true,
+    });
+    cachedDrawerPlaylists = (Array.isArray(data?.playlist) ? data.playlist : [])
+      .map(mapPlaylist)
+      .filter(Boolean);
+    await publishDrawerSection(cachedDrawerPlaylists);
+  } catch (err) {
+    if (notifyOnError) {
+      await ctx.ui.toast(`同步网易云歌单失败：${err?.message || err}`).catch(() => {});
+    }
+  }
+}
+
+async function registerStaticUiExtensions() {
+  if (!ctx?.ui) return;
+  await Promise.allSettled([
+    ctx.ui.setContextMenuItems([
+      { id: "netease-like", label: "红心收藏 / 取消喜欢（网易云）", when: "own-plugin" },
+      { id: "netease-comments", label: "查看网易云热评", when: "all" },
+      { id: "netease-simi", label: "查找相似歌曲（网易云）", when: "all" },
+    ]),
+    ctx.ui.setCommands([
+      {
+        id: "play-daily",
+        label: "播放每日推荐",
+        description: "获取网易云今日推荐歌曲并立即播放",
+      },
+      {
+        id: "play-fm",
+        label: "开启私人 FM",
+        description: "启动网易云私人 FM 电台，播至末尾自动续播",
+      },
+      {
+        id: "refresh-drawer",
+        label: "刷新左侧歌单",
+        description: "重新同步网易云账号歌单到左侧抽屉",
+      },
+    ]),
+  ]);
+}
+
+async function fetchPersonalFmTracks() {
+  const [{ data }, playCfg] = await Promise.all([
+    api.weapiPost("/weapi/v1/radio/get", {}),
+    getPlayabilityConfig(),
+  ]);
+  const rawList = Array.isArray(data?.data) ? data.data : [];
+  const filtered = playCfg.filterUnplayable
+    ? rawList.filter((s) => isPrivilegePlayable(s, s?.privilege, playCfg))
+    : rawList;
+  return filtered.map((s) => mapSongToTrack(s)).filter(Boolean);
+}
+
+async function playDailyRecommendations() {
+  const profile = await api.fetchAccountProfile({ forceRefresh: false });
+  if (!profile) {
+    throw new PluginError("AUTH_REQUIRED", "请先在设置中登录网易云音乐账号");
+  }
+  const [{ data }, playCfg] = await Promise.all([
+    api.weapiPost("/weapi/v3/discovery/recommend/songs", {}),
+    getPlayabilityConfig(),
+  ]);
+  const daily = data?.data?.dailySongs || [];
+  const filtered = playCfg.filterUnplayable
+    ? daily.filter((s) => isPrivilegePlayable(s, s?.privilege, playCfg))
+    : daily;
+  const tracks = filtered.map((s) => mapSongToTrack(s)).filter(Boolean);
+  if (tracks.length === 0) {
+    await ctx.ui.toast("今日暂无可播放的每日推荐歌曲");
+    return;
+  }
+  activeDrawerItemId = DRAWER_DAILY_ID;
+  await ctx.queue.playTracks(tracks, {
+    startIndex: 0,
+    queueId: "daily-recommend",
+    queueTitle: "网易云每日推荐",
+  });
+  await publishDrawerSection();
+  await ctx.ui.toast(`已开始播放每日推荐（${tracks.length} 首）`);
+}
+
+async function playPersonalFm() {
+  const tracks = await fetchPersonalFmTracks();
+  if (tracks.length === 0) {
+    await ctx.ui.toast("暂未获取到私人 FM 推荐歌曲");
+    return;
+  }
+  activeDrawerItemId = DRAWER_FM_ID;
+  await ctx.queue.playTracks(tracks, {
+    startIndex: 0,
+    queueId: "personal-fm",
+    queueTitle: "网易云私人 FM",
+  });
+  await publishDrawerSection();
+  await ctx.ui.toast("已开启网易云私人 FM");
+}
+
+async function showCommentsDetail(songId, track) {
+  const { data } = await api.weapiPost(
+    `/weapi/v1/resource/comments/R_SO_4_${songId}`,
+    {
+      rid: `R_SO_4_${songId}`,
+      limit: 20,
+      offset: 0,
+      beforeTime: 0,
+    },
+  );
+  const hot = Array.isArray(data?.hotComments) ? data.hotComments : [];
+  const latest = Array.isArray(data?.comments) ? data.comments : [];
+  const total = Number(data?.total || 0);
+  const mapComment = (c) => ({
+    title: c?.user?.nickname || "网易云用户",
+    subtitle: c?.timeStr || formatCommentTime(c?.time) || undefined,
+    body: String(c?.content || "").trim(),
+    meta: formatCommentCount(c?.likedCount),
+  });
+
+  const blocks = [
+    {
+      type: "kv",
+      items: [
+        { key: "总评论数", value: total > 0 ? total.toLocaleString() : String(hot.length + latest.length) },
+        { key: "精彩热评", value: `${hot.length} 条` },
+      ],
+    },
+  ];
+  if (hot.length > 0) {
+    blocks.push({
+      type: "list",
+      heading: "精彩评论",
+      items: hot.slice(0, 15).map(mapComment),
+    });
+  }
+  if (latest.length > 0) {
+    blocks.push({
+      type: "list",
+      heading: hot.length > 0 ? "最新评论" : "热门评论",
+      items: latest.slice(0, 15).map(mapComment),
+    });
+  }
+  if (hot.length === 0 && latest.length === 0) {
+    blocks.push({ type: "text", text: "这首歌暂时还没有评论。" });
+  }
+
+  lastDetailContext = { kind: "comments", songId, track };
+  await ctx.ui.showDetail({
+    title: `网易云热评 · ${track.title}`,
+    subtitle: track.artist || undefined,
+    blocks,
+    actions: [{ id: "refresh-comments", label: "刷新评论", primary: true }],
+  });
+}
+
+async function showSimilarSongsDetail(songId, track) {
+  const [{ data }, playCfg] = await Promise.all([
+    api.weapiPost("/weapi/v1/discovery/simiSong", {
+      songid: Number(songId),
+      limit: 15,
+      offset: 0,
+    }),
+    getPlayabilityConfig(),
+  ]);
+  const rawSongs = Array.isArray(data?.songs) ? data.songs : [];
+  const filtered = playCfg.filterUnplayable
+    ? rawSongs.filter((s) => isPrivilegePlayable(s, s?.privilege, playCfg))
+    : rawSongs;
+  const tracks = filtered.map((s) => mapSongToTrack(s)).filter(Boolean);
+
+  lastDetailContext = { kind: "simi", songId, track, tracks };
+  await ctx.ui.showDetail({
+    title: `相似歌曲 · ${track.title}`,
+    subtitle: tracks.length > 0 ? `点击任意曲目可立即插播（共 ${tracks.length} 首）` : track.artist || undefined,
+    blocks:
+      tracks.length > 0
+        ? [{ type: "tracks", heading: "网易云相似推荐", tracks }]
+        : [{ type: "text", text: "暂未找到相似歌曲推荐。" }],
+    actions:
+      tracks.length > 0
+        ? [{ id: "append-simi-tracks", label: "全部加入播放队列", primary: true }]
+        : undefined,
+  });
+}
+
+async function toggleNeteaseLike(songId, track) {
+  const profile = await api.fetchAccountProfile({ forceRefresh: false });
+  if (!profile) {
+    throw new PluginError("AUTH_REQUIRED", "请先在设置中登录网易云音乐账号");
+  }
+  const likedSet = await fetchLikedSongIdSet(profile);
+  const nextLike = !likedSet.has(songId);
+  const { data } = await api.weapiPost("/weapi/radio/like", {
+    alg: "itembased",
+    trackId: Number(songId),
+    like: nextLike,
+    time: "3",
+  });
+  if (Number(data?.code) !== 200) {
+    throw new PluginError(
+      "NETWORK_ERROR",
+      data?.message || "更新网易云红心状态失败",
+    );
+  }
+  if (nextLike) likedSet.add(songId);
+  else likedSet.delete(songId);
+  await ctx.ui.toast(
+    nextLike
+      ? `已将「${track.title}」红心收藏到网易云`
+      : `已取消「${track.title}」的网易云红心`,
+  );
+}
+
+const pluginDefinition = definePlugin({
   async activate(pluginCtx) {
     ctx = pluginCtx;
     api = createNeteaseClient(ctx);
+    await registerStaticUiExtensions();
+    unsubscribeConfig = ctx.config.onChange(() => {
+      syncUserPlaylistsToDrawer().catch(() => {});
+    });
+    // 异步非阻塞拉取用户歌单到左抽屉，绝不阻塞插件启动握手
+    syncUserPlaylistsToDrawer().catch(() => {});
     ctx.logger.info("网易云音乐插件已启动");
   },
 
   async deactivate() {
+    if (unsubscribeConfig) {
+      unsubscribeConfig();
+      unsubscribeConfig = null;
+    }
     if (ctx) ctx.logger.info("网易云音乐插件已停止");
+    playlistDetailCache.clear();
+    cachedDrawerPlaylists = [];
+    activeDrawerItemId = null;
+    likedIdsCache = { userId: null, ids: new Set(), fetchedAt: 0 };
+    lastDetailContext = null;
+    skipGuard = { count: 0, windowStart: 0, lastUri: "" };
+    fmRefillInFlight = false;
     ctx = null;
     api = null;
   },
@@ -287,17 +698,27 @@ export default definePlugin({
       if (!q) return { items: [], hasMore: false, total: 0 };
       const limit = Math.min(50, Math.max(1, Number(pageSize) || 30));
       const offset = (Math.max(1, Number(page) || 1) - 1) * limit;
-      const data = await api.eapiPost(
-        "/api/cloudsearch/pc",
-        { s: q, type: 1, limit, offset, total: true },
-        { signal },
-      );
-      const songs = Array.isArray(data?.result?.songs) ? data.result.songs : [];
+      const [data, playCfg] = await Promise.all([
+        api.eapiPost(
+          "/api/cloudsearch/pc",
+          { s: q, type: 1, limit, offset, total: true },
+          { signal },
+        ),
+        getPlayabilityConfig(),
+      ]);
+      const rawSongs = Array.isArray(data?.result?.songs)
+        ? data.result.songs
+        : [];
       const total = Number(data?.result?.songCount || 0);
-      const items = songs.map((s) => mapSongToTrack(s)).filter(Boolean);
+      const filtered = playCfg.filterUnplayable
+        ? rawSongs.filter((s) =>
+            isPrivilegePlayable(s, s?.privilege, playCfg),
+          )
+        : rawSongs;
+      const items = filtered.map((s) => mapSongToTrack(s)).filter(Boolean);
       return {
         items,
-        hasMore: offset + items.length < total && items.length > 0,
+        hasMore: offset + rawSongs.length < total && rawSongs.length > 0,
         total,
       };
     },
@@ -350,11 +771,10 @@ export default definePlugin({
       const id = String(albumId || "").trim();
       if (!/^\d+$/.test(id))
         throw new PluginError("NOT_FOUND", "无效的专辑 ID");
-      const { data } = await api.weapiPost(
-        `/weapi/v1/album/${id}`,
-        {},
-        { signal },
-      );
+      const [{ data }, playCfg] = await Promise.all([
+        api.weapiPost(`/weapi/v1/album/${id}`, {}, { signal }),
+        getPlayabilityConfig(),
+      ]);
       const album = mapAlbum(data?.album) || {
         id,
         title: id,
@@ -362,7 +782,13 @@ export default definePlugin({
       };
       const fallbackAlbumPic =
         data?.album?.picUrl || data?.album?.blurPicUrl || null;
-      const tracks = (Array.isArray(data?.songs) ? data.songs : [])
+      const rawSongs = Array.isArray(data?.songs) ? data.songs : [];
+      const filtered = playCfg.filterUnplayable
+        ? rawSongs.filter((s) =>
+            isPrivilegePlayable(s, s?.privilege, playCfg),
+          )
+        : rawSongs;
+      const tracks = filtered
         .map((s) => mapSongToTrack(s, fallbackAlbumPic))
         .filter(Boolean);
       return { album, tracks };
@@ -370,58 +796,103 @@ export default definePlugin({
 
     async getPlaylistTracks(
       playlistId,
-      { page = 1, pageSize = 50, signal } = {},
+      { page = 1, pageSize = 200, signal } = {},
     ) {
       const id = String(playlistId || "").trim();
       if (!/^\d+$/.test(id))
         throw new PluginError("NOT_FOUND", "无效的歌单 ID");
-      const limit = Math.min(100, Math.max(1, Number(pageSize) || 50));
-      const offset = (Math.max(1, Number(page) || 1) - 1) * limit;
+      const limit = Math.min(500, Math.max(1, Number(pageSize) || 200));
+      const pageNum = Math.max(1, Number(page) || 1);
+      const offset = (pageNum - 1) * limit;
+      const playCfg = await getPlayabilityConfig();
 
-      const { data } = await api.weapiPost(
-        "/weapi/v6/playlist/detail",
-        { id: Number(id), n: 100000, s: 0 },
-        { signal },
-      );
-      const rawPl = data?.playlist;
-      if (!rawPl) throw new PluginError("NOT_FOUND", "歌单不存在或无权访问");
+      // 短缓存歌单结构与全量 trackIds（仅第一页主动刷新，翻页复用避免重复请求 /playlist/detail）
+      const now = Date.now();
+      let cached =
+        pageNum > 1 ? playlistDetailCache.get(id) || null : null;
+      if (cached && now - cached.fetchedAt > PLAYLIST_CACHE_TTL_MS) {
+        playlistDetailCache.delete(id);
+        cached = null;
+      }
 
-      const playlist = mapPlaylist(rawPl) || { id, title: id };
-      const allTrackIds = Array.isArray(rawPl.trackIds)
-        ? rawPl.trackIds.map((item) => String(item.id))
-        : [];
-      const embeddedTracks = (Array.isArray(rawPl.tracks) ? rawPl.tracks : [])
-        .map((s) => mapSongToTrack(s))
-        .filter(Boolean);
+      if (!cached) {
+        const { data } = await api.weapiPost(
+          "/weapi/v6/playlist/detail",
+          { id: Number(id), n: 100000, s: 0 },
+          { signal },
+        );
+        const rawPl = data?.playlist;
+        if (!rawPl) throw new PluginError("NOT_FOUND", "歌单不存在或无权访问");
 
-      let pageTracks = [];
-      let total = allTrackIds.length || embeddedTracks.length;
+        const playlist = mapPlaylist(rawPl) || { id, title: id };
+        const allTrackIds = Array.isArray(rawPl.trackIds)
+          ? rawPl.trackIds.map((item) => String(item.id))
+          : [];
+        const embeddedRaw = Array.isArray(rawPl.tracks) ? rawPl.tracks : [];
+        const privilegeById = buildPrivilegeMap(data?.privileges);
+
+        cached = {
+          playlist,
+          allTrackIds,
+          embeddedRaw,
+          embeddedById: new Map(
+            embeddedRaw
+              .filter((s) => s && s.id != null)
+              .map((s) => [String(s.id), s]),
+          ),
+          privilegeById,
+          fetchedAt: now,
+        };
+        playlistDetailCache.delete(id);
+        playlistDetailCache.set(id, cached);
+        if (playlistDetailCache.size > MAX_PLAYLIST_CACHE) {
+          const oldest = playlistDetailCache.keys().next().value;
+          playlistDetailCache.delete(oldest);
+        }
+      }
+
+      const { playlist, allTrackIds, embeddedRaw, embeddedById, privilegeById } =
+        cached;
+      let pageRawSongs = [];
+      let total = allTrackIds.length || embeddedRaw.length;
 
       if (allTrackIds.length > 0) {
         const sliceIds = allTrackIds.slice(offset, offset + limit);
-        const embeddedById = new Map(embeddedTracks.map((t) => [t.id, t]));
         const missingIds = sliceIds.filter((tid) => {
           const existing = embeddedById.get(tid);
-          return !existing || !existing.artworkUrl;
+          return !existing || !(existing.al?.picUrl || existing.album?.picUrl);
         });
         if (missingIds.length > 0) {
-          const fetched = await fetchSongDetailsByIds(missingIds, signal);
-          for (const t of fetched) {
-            const prev = embeddedById.get(t.id);
-            embeddedById.set(
-              t.id,
-              prev
-                ? { ...prev, ...t, artworkUrl: t.artworkUrl || prev.artworkUrl }
-                : t,
-            );
+          const fetched = await fetchSongDetailsWithPrivileges(
+            missingIds,
+            signal,
+          );
+          for (const rawSong of fetched.songs) {
+            if (rawSong && rawSong.id != null) {
+              embeddedById.set(String(rawSong.id), rawSong);
+            }
+          }
+          for (const [k, v] of fetched.privilegeById) {
+            privilegeById.set(k, v);
           }
         }
-        pageTracks = sliceIds
+        pageRawSongs = sliceIds
           .map((tid) => embeddedById.get(tid))
           .filter(Boolean);
       } else {
-        pageTracks = embeddedTracks.slice(offset, offset + limit);
+        pageRawSongs = embeddedRaw.slice(offset, offset + limit);
       }
+
+      const filtered = playCfg.filterUnplayable
+        ? pageRawSongs.filter((s) =>
+            isPrivilegePlayable(
+              s,
+              privilegeById.get(String(s.id)) || s?.privilege,
+              playCfg,
+            ),
+          )
+        : pageRawSongs;
+      const pageTracks = filtered.map((s) => mapSongToTrack(s)).filter(Boolean);
 
       return {
         playlist,
@@ -435,9 +906,10 @@ export default definePlugin({
 
     async getHomeSections({ signal } = {}) {
       const sections = [];
-      const profile = await api
-        .fetchAccountProfile({ signal })
-        .catch(() => null);
+      const [profile, playCfg] = await Promise.all([
+        api.fetchAccountProfile({ signal }).catch(() => null),
+        getPlayabilityConfig(),
+      ]);
 
       if (profile) {
         const [dailyRes, userPlRes, recPlRes] = await Promise.allSettled([
@@ -461,7 +933,10 @@ export default definePlugin({
 
         if (dailyRes.status === "fulfilled") {
           const daily = dailyRes.value?.data?.data?.dailySongs || [];
-          const items = daily
+          const filteredDaily = playCfg.filterUnplayable
+            ? daily.filter((s) => isPrivilegePlayable(s, s?.privilege, playCfg))
+            : daily;
+          const items = filteredDaily
             .slice(0, 20)
             .map((s) => mapSongToTrack(s))
             .filter(Boolean);
@@ -549,7 +1024,17 @@ export default definePlugin({
           }
         }
         if (newSongRes.status === "fulfilled") {
-          const songs = (newSongRes.value?.data?.result || [])
+          const rawNew = newSongRes.value?.data?.result || [];
+          const filteredNew = playCfg.filterUnplayable
+            ? rawNew.filter((item) =>
+                isPrivilegePlayable(
+                  item?.song,
+                  item?.song?.privilege,
+                  playCfg,
+                ),
+              )
+            : rawNew;
+          const songs = filteredNew
             .map((item) => mapSongToTrack(item?.song, item?.picUrl))
             .filter(Boolean);
           if (songs.length > 0) {
@@ -724,12 +1209,16 @@ export default definePlugin({
           Referer: "https://music.163.com/",
         },
         mimeType: mimeFromType(item.type),
+        // 按 Dreamisle SDK StreamSource 规范直接输出 bps（网易云 item.br 原始单位即为 bps）
         bitrate:
           Number.isFinite(item.br) && item.br > 0
-            ? Math.round(item.br / 1000)
+            ? Math.round(item.br)
             : undefined,
         sampleRate:
-          Number.isFinite(item.sr) && item.sr > 0 ? item.sr : undefined,
+          Number.isFinite(item.sr) && item.sr > 0
+            ? Math.round(item.sr)
+            : undefined,
+        bitsPerSample: inferBitsPerSample(item.level, item.type),
         codec:
           typeof item.type === "string" ? item.type.toUpperCase() : undefined,
         expiresAt: Date.now() + Math.max(60, expiSec - 60) * 1000,
@@ -810,6 +1299,10 @@ export default definePlugin({
         await api.weapiPost("/weapi/logout", {});
       } catch {}
       await api.clearAuth();
+      cachedDrawerPlaylists = [];
+      activeDrawerItemId = null;
+      likedIdsCache = { userId: null, ids: new Set(), fetchedAt: 0 };
+      await ctx?.ui?.setDrawerSections([]).catch(() => {});
     },
 
     qr: {
@@ -863,6 +1356,8 @@ export default definePlugin({
           ctx.logger.info("网易云扫码登录成功", {
             user: profile?.nickname || "unknown",
           });
+          likedIdsCache = { userId: null, ids: new Set(), fetchedAt: 0 };
+          syncUserPlaylistsToDrawer().catch(() => {});
           return {
             status: "confirmed",
             account: {
@@ -915,6 +1410,8 @@ export default definePlugin({
           );
         }
         ctx.logger.info("网易云 Cookie 登录成功", { user: profile.nickname });
+        likedIdsCache = { userId: null, ids: new Set(), fetchedAt: 0 };
+        syncUserPlaylistsToDrawer().catch(() => {});
         return {
           loggedIn: true,
           displayName: profile.nickname,
@@ -924,4 +1421,147 @@ export default definePlugin({
       },
     },
   },
+
+  lifecycle: {
+    async onTrackChange({ track }) {
+      if (!ctx || !track) return;
+      // 切到另一首歌时，如果播放正常进入私人 FM 末尾，自动向队列续加下一批 FM 曲目
+      if (track.uri !== skipGuard.lastUri) {
+        skipGuard.lastUri = "";
+      }
+      if (fmRefillInFlight) return;
+      try {
+        const q = await ctx.queue.get();
+        const aq = q?.activeQueue;
+        if (
+          aq?.type === "online-playlist" &&
+          aq.pluginId === ctx.pluginId &&
+          aq.id === "personal-fm" &&
+          q.tracks.length > 0 &&
+          q.currentIndex >= q.tracks.length - 1
+        ) {
+          fmRefillInFlight = true;
+          const existingUris = new Set(q.tracks.map((item) => item.uri));
+          const nextBatch = (await fetchPersonalFmTracks()).filter(
+            (t) => !existingUris.has(`dream-track://${ctx.pluginId}/${encodeURIComponent(t.id)}`),
+          );
+          if (nextBatch.length > 0) {
+            await ctx.queue.append(nextBatch);
+          }
+        }
+      } catch {} finally {
+        fmRefillInFlight = false;
+      }
+    },
+
+    async onTrackError({ track, error }) {
+      if (!ctx || !track || track.pluginId !== ctx.pluginId) return;
+      const cfg = (await ctx.config.getAll()) || {};
+      if (cfg.autoSkipUnplayable !== true) return;
+      const code = error?.code || "";
+      if (!AUTO_SKIP_CODES.has(code)) return;
+
+      const now = Date.now();
+      if (now - skipGuard.windowStart > SKIP_WINDOW_MS) {
+        skipGuard = { count: 0, windowStart: now, lastUri: "" };
+      }
+      if (skipGuard.lastUri === track.uri) return;
+      if (skipGuard.count >= MAX_CONSECUTIVE_SKIPS) {
+        await ctx.ui
+          .toast("连续多首曲目无权限或无版权，已停止自动跳过")
+          .catch(() => {});
+        return;
+      }
+
+      const st = await ctx.player.getState().catch(() => null);
+      if (!st || st.queueLength <= 1 || st.playMode === "one") return;
+      if (st.track?.uri && st.track.uri !== track.uri) return;
+
+      skipGuard.count += 1;
+      skipGuard.lastUri = track.uri;
+      await ctx.ui
+        .toast(`「${track.title}」无权限或无版权，已自动切下一首`)
+        .catch(() => {});
+      await ctx.player.next().catch(() => {});
+    },
+  },
+
+  ui: {
+    async onDrawerItemClick({ sectionId, itemId }) {
+      if (sectionId !== DRAWER_SECTION_ID) return;
+      if (itemId === DRAWER_DAILY_ID) {
+        await playDailyRecommendations();
+        return;
+      }
+      if (itemId === DRAWER_FM_ID) {
+        await playPersonalFm();
+        return;
+      }
+      const res = await pluginDefinition.source.getPlaylistTracks(itemId, {
+        page: 1,
+        pageSize: 200,
+      });
+      const tracks = res?.tracks?.items || [];
+      if (tracks.length === 0) {
+        await ctx.ui.toast("该歌单中暂无可播放曲目");
+        return;
+      }
+      activeDrawerItemId = itemId;
+      await ctx.queue.playTracks(tracks, {
+        startIndex: 0,
+        queueId: itemId,
+        queueTitle: res.playlist?.title || itemId,
+      });
+      await publishDrawerSection();
+    },
+
+    async onContextMenuAction({ actionId, track }) {
+      if (!track) return;
+      const songId = await resolveNeteaseSongIdForTrack(track);
+      if (!songId) {
+        await ctx.ui.toast("未能在网易云匹配到该曲目");
+        return;
+      }
+      if (actionId === "netease-like") {
+        await toggleNeteaseLike(songId, track);
+      } else if (actionId === "netease-comments") {
+        await showCommentsDetail(songId, track);
+      } else if (actionId === "netease-simi") {
+        await showSimilarSongsDetail(songId, track);
+      }
+    },
+
+    async onCommand({ commandId }) {
+      if (commandId === "play-daily") {
+        await playDailyRecommendations();
+      } else if (commandId === "play-fm") {
+        await playPersonalFm();
+      } else if (commandId === "refresh-drawer") {
+        await syncUserPlaylistsToDrawer({ notifyOnError: true });
+        await ctx.ui.toast(
+          cachedDrawerPlaylists.length > 0
+            ? `已同步 ${cachedDrawerPlaylists.length} 个网易云歌单到左侧抽屉`
+            : "请先登录网易云账号并开启左侧抽屉歌单显示",
+        );
+      }
+    },
+
+    async onDetailAction({ actionId }) {
+      if (actionId === "refresh-comments" && lastDetailContext?.kind === "comments") {
+        await showCommentsDetail(lastDetailContext.songId, lastDetailContext.track);
+        return;
+      }
+      if (
+        actionId === "append-simi-tracks" &&
+        lastDetailContext?.kind === "simi" &&
+        Array.isArray(lastDetailContext.tracks) &&
+        lastDetailContext.tracks.length > 0
+      ) {
+        const added = await ctx.queue.append(lastDetailContext.tracks);
+        await ctx.ui.toast(`已将 ${added} 首相似歌曲加入播放队列`);
+      }
+    },
+  },
 });
+
+export default pluginDefinition;

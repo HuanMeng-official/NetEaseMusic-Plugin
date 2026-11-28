@@ -4,9 +4,16 @@
   "name": "网易云音乐",
   "version": "0.0.1",
   "author": "幻梦official",
-  "description": "接入网易云音乐：支持扫码/Cookie 登录个人账号、同步我的歌单与每日推荐、搜索歌曲/专辑/歌单、解析最高超清母带音质音频流与逐词/双语歌词。",
+  "description": "接入网易云音乐：支持扫码/Cookie 登录、左抽屉歌单快捷入口、每日推荐与私人 FM、右键红心收藏/热评/相似歌曲、无版权过滤与自动跳过，以及最高超清母带音质与逐词/双语歌词。",
   "entry": "index.js",
-  "capabilities": ["music-source", "lyrics-provider", "auth"],
+  "capabilities": [
+    "music-source",
+    "lyrics-provider",
+    "auth",
+    "lifecycle",
+    "ui-extension",
+    "player-controller"
+  ],
   "permissions": {
     "network": [
       "music.163.com",
@@ -18,7 +25,11 @@
       "*.netease.com"
     ],
     "allowLocalNetwork": false,
-    "secrets": true
+    "secrets": true,
+    "playerRead": true,
+    "playerControl": true,
+    "queueWrite": true,
+    "ui": true
   },
   "configSchema": [
     {
@@ -44,6 +55,27 @@
       "label": "允许播放 VIP 试听片段",
       "description": "关闭后，遇到无会员权限的 VIP 曲目将直接提示需要会员，而非播放 30 秒试听。",
       "default": false
+    },
+    {
+      "key": "filterUnplayable",
+      "type": "boolean",
+      "label": "过滤无版权与无权限曲目",
+      "description": "开启后，在搜索、歌单和专辑列表中自动隐藏无版权或当前账号无权限播放的曲目。",
+      "default": false
+    },
+    {
+      "key": "autoSkipUnplayable",
+      "type": "boolean",
+      "label": "遇到无权限 / 无版权曲目时自动切下一首",
+      "description": "开启后，网易云曲目因 VIP 限制或无版权无法播放时自动跳过（连续失败上限保护，避免死循环）。",
+      "default": false
+    },
+    {
+      "key": "showPlaylistsInDrawer",
+      "type": "boolean",
+      "label": "在左侧抽屉显示我的网易云歌单",
+      "description": "开启后，已登录网易云账号时会在左侧歌单抽屉底部注册可折叠的「网易云歌单」快捷入口（含每日推荐与私人 FM）。",
+      "default": true
     },
     {
       "key": "enableLocalCoverMatch",
