@@ -1,6 +1,6 @@
 # 网易云音乐插件（Dreamisle）
 
-面向 Dreamisle 插件生态（`apiVersion: 1`）的零依赖网易云音乐插件。
+面向 [Dreamisle](https://github.com/Dreamisle-Dev/Dreamisle-electron) 插件生态（`apiVersion: 1`）的网易云音乐插件。
 
 ## 功能
 
