@@ -172,15 +172,34 @@ export function createNeteaseClient(ctx) {
       pathname.includes("?") ? "&" : "?"
     }csrf_token=${encodeURIComponent(csrfToken)}`;
 
-    const res = await ctx.http.fetch(url, {
-      method: "POST",
-      headers: await getCommonHeaders({
-        Cookie: await buildCookieHeader(),
-      }),
-      body,
-      timeoutMs: 12000,
-      signal,
+    const reqHeaders = await getCommonHeaders({
+      Cookie: await buildCookieHeader(),
     });
+    let res;
+    try {
+      res = await ctx.http.fetch(url, {
+        method: "POST",
+        headers: reqHeaders,
+        body,
+        timeoutMs: 12000,
+        signal,
+      });
+    } catch (err) {
+      const retryable =
+        !signal?.aborted &&
+        (err?.code === "NETWORK_ERROR" || err?.code === "TIMEOUT");
+      ctx.logger.warn(
+        `网易云 weapi 请求失败 [${pathname}]: ${err?.code || "ERR"} ${err?.message || err}`,
+      );
+      if (!retryable) throw err;
+      res = await ctx.http.fetch(url, {
+        method: "POST",
+        headers: reqHeaders,
+        body,
+        timeoutMs: 12000,
+        signal,
+      });
+    }
 
     const receivedCookies = extractSetCookies(res.setCookies);
     if (saveSetCookies && Object.keys(receivedCookies).length > 0) {
@@ -236,18 +255,38 @@ export function createNeteaseClient(ctx) {
     };
     const encrypted = eapiEncrypt(apiPath, payload);
     const eapiUrlPath = apiPath.replace(/^\/api\//, "/eapi/");
-    const url = `https://interface3.music.163.com${eapiUrlPath}`;
+    const primaryUrl = `https://interface3.music.163.com${eapiUrlPath}`;
+    const fallbackUrl = `https://interface.music.163.com${eapiUrlPath}`;
     const body = new URLSearchParams(encrypted).toString();
 
-    const res = await ctx.http.fetch(url, {
-      method: "POST",
-      headers: await getCommonHeaders({
-        Cookie: await buildCookieHeader(),
-      }),
-      body,
-      timeoutMs: 12000,
-      signal,
+    const reqHeaders = await getCommonHeaders({
+      Cookie: await buildCookieHeader(),
     });
+    let res;
+    try {
+      res = await ctx.http.fetch(primaryUrl, {
+        method: "POST",
+        headers: reqHeaders,
+        body,
+        timeoutMs: 12000,
+        signal,
+      });
+    } catch (err) {
+      const retryable =
+        !signal?.aborted &&
+        (err?.code === "NETWORK_ERROR" || err?.code === "TIMEOUT");
+      ctx.logger.warn(
+        `网易云 eapi 主网关失败 [${apiPath}]: ${err?.code || "ERR"} ${err?.message || err}`,
+      );
+      if (!retryable) throw err;
+      res = await ctx.http.fetch(fallbackUrl, {
+        method: "POST",
+        headers: reqHeaders,
+        body,
+        timeoutMs: 12000,
+        signal,
+      });
+    }
 
     let json;
     try {
