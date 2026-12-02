@@ -231,7 +231,7 @@ export function createNeteaseClient(ctx) {
     return { data: json, setCookies: receivedCookies };
   }
 
-  async function eapiPost(apiPath, data = {}, { signal } = {}) {
+  async function eapiPost(apiPath, data = {}, { signal, timeoutMs = 10000 } = {}) {
     const device = await ensureDeviceMeta();
     const cookies = await getCookieMap();
     const headerObj = {
@@ -258,6 +258,8 @@ export function createNeteaseClient(ctx) {
     const primaryUrl = `https://interface3.music.163.com${eapiUrlPath}`;
     const fallbackUrl = `https://interface.music.163.com${eapiUrlPath}`;
     const body = new URLSearchParams(encrypted).toString();
+    const primaryTimeout = Math.max(3000, Number(timeoutMs) || 10000);
+    const fallbackTimeout = Math.max(3000, Math.min(primaryTimeout, 6000));
 
     const reqHeaders = await getCommonHeaders({
       Cookie: await buildCookieHeader(),
@@ -268,7 +270,7 @@ export function createNeteaseClient(ctx) {
         method: "POST",
         headers: reqHeaders,
         body,
-        timeoutMs: 12000,
+        timeoutMs: primaryTimeout,
         signal,
       });
     } catch (err) {
@@ -283,7 +285,7 @@ export function createNeteaseClient(ctx) {
         method: "POST",
         headers: reqHeaders,
         body,
-        timeoutMs: 12000,
+        timeoutMs: fallbackTimeout,
         signal,
       });
     }

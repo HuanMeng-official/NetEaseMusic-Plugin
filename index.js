@@ -1174,7 +1174,7 @@ const pluginDefinition = definePlugin({
           encodeType: "flac",
           ...(level === "sky" ? { immerseType: "c51" } : {}),
         },
-        { signal },
+        { signal, timeoutMs: 8000 },
       );
 
       const item = Array.isArray(res?.data) ? res.data[0] : null;
